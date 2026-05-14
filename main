@@ -1,0 +1,1049 @@
+"""
+PyBlender3D - A Blender-like 3D Editor in Python
+=================================================
+Dependencies:
+    pip install pygame PyOpenGL PyOpenGL_accelerate numpy
+
+Controls:
+    Middle Mouse + Drag     : Orbit viewport
+    Shift + Middle Mouse    : Pan viewport
+    Scroll Wheel            : Zoom in/out
+    Left Click              : Select object
+    G                       : Grab/Move selected
+    R                       : Rotate selected
+    S                       : Scale selected
+    X / Y / Z (after G/R/S): Constrain to axis
+    Numpad 1/3/7            : Front/Right/Top view
+    Numpad 5                : Toggle perspective/ortho
+    A                       : Select / Deselect all
+    Delete                  : Delete selected
+    Shift+A                 : Add object menu
+    Tab                     : Toggle Edit Mode (vertex display)
+    F1                      : Add Cube
+    F2                      : Add Sphere
+    F3                      : Add Plane
+    F4                      : Add Cylinder
+    H                       : Show/hide overlay stats
+"""
+
+import sys
+import math
+import time
+import numpy as np
+
+try:
+    import pygame
+    from pygame.locals import *
+except ImportError:
+    print("ERROR: pygame not found. Install with: pip install pygame")
+    sys.exit(1)
+
+try:
+    from OpenGL.GL import *
+    from OpenGL.GLU import *
+    from OpenGL.GLUT import *
+except ImportError:
+    print("ERROR: PyOpenGL not found. Install with: pip install PyOpenGL PyOpenGL_accelerate")
+    sys.exit(1)
+
+
+# ─────────────────────────── Math Helpers ─────────────────────────────────────
+
+def mat4_identity():
+    return np.eye(4, dtype=np.float32)
+
+def mat4_translate(tx, ty, tz):
+    m = np.eye(4, dtype=np.float32)
+    m[3, 0], m[3, 1], m[3, 2] = tx, ty, tz
+    return m
+
+def mat4_scale(sx, sy, sz):
+    m = np.eye(4, dtype=np.float32)
+    m[0, 0], m[1, 1], m[2, 2] = sx, sy, sz
+    return m
+
+def mat4_rot_x(angle):
+    c, s = math.cos(angle), math.sin(angle)
+    m = np.eye(4, dtype=np.float32)
+    m[1,1]=c; m[1,2]=-s; m[2,1]=s; m[2,2]=c
+    return m
+
+def mat4_rot_y(angle):
+    c, s = math.cos(angle), math.sin(angle)
+    m = np.eye(4, dtype=np.float32)
+    m[0,0]=c; m[0,2]=s; m[2,0]=-s; m[2,2]=c
+    return m
+
+def mat4_rot_z(angle):
+    c, s = math.cos(angle), math.sin(angle)
+    m = np.eye(4, dtype=np.float32)
+    m[0,0]=c; m[0,1]=-s; m[1,0]=s; m[1,1]=c
+    return m
+
+def normalize(v):
+    n = np.linalg.norm(v)
+    return v / n if n > 1e-8 else v
+
+def unproject(win_x, win_y, win_z, modelview, projection, viewport):
+    """Unproject window coordinates to world coordinates."""
+    mvp = projection @ modelview
+    inv = np.linalg.inv(mvp)
+    ndc = np.array([
+        (win_x - viewport[0]) / viewport[2] * 2 - 1,
+        (win_y - viewport[1]) / viewport[3] * 2 - 1,
+        win_z * 2 - 1,
+        1.0
+    ], dtype=np.float64)
+    world = inv @ ndc
+    if abs(world[3]) < 1e-8:
+        return np.zeros(3)
+    return world[:3] / world[3]
+
+
+# ─────────────────────────── Geometry Generators ──────────────────────────────
+
+def make_cube():
+    verts = np.array([
+        [-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],  # back
+        [-1,-1, 1],[1,-1, 1],[1,1, 1],[-1,1, 1],  # front
+    ], dtype=np.float32) * 0.5
+
+    faces = [
+        [0,1,2,3], [4,5,6,7], [0,1,5,4],
+        [2,3,7,6], [0,3,7,4], [1,2,6,5]
+    ]
+    normals = [
+        [0,0,-1],[0,0,1],[0,-1,0],
+        [0,1,0],[-1,0,0],[1,0,0]
+    ]
+    tris = []
+    tri_normals = []
+    for face, normal in zip(faces, normals):
+        a,b,c,d = [verts[i] for i in face]
+        tris.extend([[a,b,c],[a,c,d]])
+        tri_normals.extend([normal, normal])
+    edges = set()
+    for face in faces:
+        for i in range(len(face)):
+            e = tuple(sorted([face[i], face[(i+1)%len(face)]]))
+            edges.add(e)
+    edge_verts = [(verts[a], verts[b]) for a,b in edges]
+    return np.array(tris, np.float32), np.array(tri_normals, np.float32), edge_verts, verts
+
+def make_sphere(lat=16, lon=16, r=0.5):
+    tris, normals_list = [], []
+    for i in range(lat):
+        for j in range(lon):
+            theta1 = math.pi * i / lat
+            theta2 = math.pi * (i+1) / lat
+            phi1 = 2*math.pi * j / lon
+            phi2 = 2*math.pi * (j+1) / lon
+            def pt(t,p): return np.array([r*math.sin(t)*math.cos(p), r*math.cos(t), r*math.sin(t)*math.sin(p)], dtype=np.float32)
+            def nm(t,p): return normalize(np.array([math.sin(t)*math.cos(p), math.cos(t), math.sin(t)*math.sin(p)], dtype=np.float32))
+            p = [pt(theta1,phi1),pt(theta1,phi2),pt(theta2,phi2),pt(theta2,phi1)]
+            n = [nm(theta1,phi1),nm(theta1,phi2),nm(theta2,phi2),nm(theta2,phi1)]
+            avg_n = normalize(sum(n))
+            tris.extend([[p[0],p[1],p[2]],[p[0],p[2],p[3]]])
+            normals_list.extend([avg_n, avg_n])
+    verts = np.unique(np.array(tris,np.float32).reshape(-1,3), axis=0)
+    return np.array(tris, np.float32), np.array(normals_list, np.float32), [], verts
+
+def make_plane():
+    verts = np.array([[-1,-1,0],[1,-1,0],[1,1,0],[-1,1,0]], dtype=np.float32) * 0.5
+    tris = np.array([[[verts[0],verts[1],verts[2]],[verts[0],verts[2],verts[3]]]], np.float32).reshape(-1,3,3)
+    normals = np.array([[0,0,1],[0,0,1]], np.float32)
+    edges_idx = [(0,1),(1,2),(2,3),(3,0),(0,2)]
+    edge_verts = [(verts[a], verts[b]) for a,b in edges_idx]
+    return tris, normals, edge_verts, verts
+
+def make_cylinder(segs=16, r=0.5, h=1.0):
+    tris, normals_list = [], []
+    top, bot = np.array([0, h/2, 0], np.float32), np.array([0, -h/2, 0], np.float32)
+    for i in range(segs):
+        a1 = 2*math.pi*i/segs
+        a2 = 2*math.pi*(i+1)/segs
+        p1t = np.array([r*math.cos(a1), h/2, r*math.sin(a1)], np.float32)
+        p2t = np.array([r*math.cos(a2), h/2, r*math.sin(a2)], np.float32)
+        p1b = np.array([r*math.cos(a1),-h/2, r*math.sin(a1)], np.float32)
+        p2b = np.array([r*math.cos(a2),-h/2, r*math.sin(a2)], np.float32)
+        # top cap
+        tris.append([top, p1t, p2t]); normals_list.append([0,1,0])
+        # bottom cap
+        tris.append([bot, p2b, p1b]); normals_list.append([0,-1,0])
+        # side
+        n = normalize(np.array([math.cos((a1+a2)/2),0,math.sin((a1+a2)/2)], np.float32))
+        tris.extend([[p1t,p2t,p2b],[p1t,p2b,p1b]]); normals_list.extend([n,n])
+    verts = np.unique(np.array(tris,np.float32).reshape(-1,3), axis=0)
+    return np.array(tris, np.float32), np.array(normals_list, np.float32), [], verts
+
+
+# ─────────────────────────── Scene Object ─────────────────────────────────────
+
+_obj_counter = 0
+
+class Object3D:
+    def __init__(self, name, mesh_type="cube"):
+        global _obj_counter
+        _obj_counter += 1
+        self.id = _obj_counter
+        self.name = name
+        self.mesh_type = mesh_type
+        self.location = np.array([0.0, 0.0, 0.0], np.float32)
+        self.rotation = np.array([0.0, 0.0, 0.0], np.float32)  # euler XYZ radians
+        self.scale    = np.array([1.0, 1.0, 1.0], np.float32)
+        self.color    = (0.8, 0.6, 0.2, 1.0)
+        self.selected = False
+        self.visible  = True
+        self._build_mesh(mesh_type)
+
+    def _build_mesh(self, mesh_type):
+        builders = {
+            "cube":     make_cube,
+            "sphere":   make_sphere,
+            "plane":    make_plane,
+            "cylinder": make_cylinder,
+        }
+        fn = builders.get(mesh_type, make_cube)
+        self.tris, self.normals, self.edges, self.verts_local = fn()
+
+    def get_model_matrix(self):
+        T = mat4_translate(*self.location)
+        Rx = mat4_rot_x(self.rotation[0])
+        Ry = mat4_rot_y(self.rotation[1])
+        Rz = mat4_rot_z(self.rotation[2])
+        S = mat4_scale(*self.scale)
+        return T @ Ry @ Rx @ Rz @ S
+
+    def world_verts(self):
+        M = self.get_model_matrix()
+        ones = np.ones((len(self.verts_local), 1), np.float32)
+        v4 = np.hstack([self.verts_local, ones])
+        return (v4 @ M.T)[:, :3]
+
+    def center_world(self):
+        return np.array(self.location, np.float32)
+
+    def draw(self, selected=False, edit_mode=False):
+        if not self.visible:
+            return
+        glPushMatrix()
+        M = self.get_model_matrix()
+        glMultMatrixf(M.T.flatten())
+
+        # Solid shaded face
+        glEnable(GL_LIGHTING)
+        if selected:
+            glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT,  [0.3, 0.4, 0.6, 1])
+            glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE,  [0.4, 0.6, 1.0, 1])
+            glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, [0.8, 0.8, 1.0, 1])
+        else:
+            r, g, b, a = self.color
+            glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT,  [r*0.3, g*0.3, b*0.3, a])
+            glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE,  [r, g, b, a])
+            glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, [0.3, 0.3, 0.3, 1])
+        glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 32)
+
+        glBegin(GL_TRIANGLES)
+        for tri, norm in zip(self.tris, self.normals):
+            glNormal3fv(norm)
+            for v in tri:
+                glVertex3fv(v)
+        glEnd()
+        glDisable(GL_LIGHTING)
+
+        # Wireframe overlay
+        if selected or edit_mode:
+            glLineWidth(1.5 if selected else 1.0)
+            glColor3f(1.0, 0.6, 0.0) if selected else glColor3f(0.3, 0.3, 0.3)
+            glPolygonOffset(-1, -1)
+            glEnable(GL_POLYGON_OFFSET_LINE)
+            glPolygonMode(GL_FRONT_AND_BACK, GL_LINE)
+            glBegin(GL_TRIANGLES)
+            for tri in self.tris:
+                for v in tri:
+                    glVertex3fv(v)
+            glEnd()
+            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
+            glDisable(GL_POLYGON_OFFSET_LINE)
+        else:
+            # Always draw a subtle dark wire on top
+            glLineWidth(0.5)
+            glColor4f(0,0,0,0.25)
+            glPolygonOffset(-1,-1)
+            glEnable(GL_POLYGON_OFFSET_LINE)
+            glPolygonMode(GL_FRONT_AND_BACK, GL_LINE)
+            glBegin(GL_TRIANGLES)
+            for tri in self.tris:
+                for v in tri:
+                    glVertex3fv(v)
+            glEnd()
+            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL)
+            glDisable(GL_POLYGON_OFFSET_LINE)
+
+        # Edit mode verts
+        if edit_mode and selected:
+            glPointSize(6)
+            glColor3f(1,0.8,0)
+            glBegin(GL_POINTS)
+            for v in self.verts_local:
+                glVertex3fv(v)
+            glEnd()
+            glPointSize(1)
+
+        glPopMatrix()
+
+    def draw_origin(self):
+        glPointSize(8)
+        glColor3f(1.0, 0.4, 0.0)
+        glBegin(GL_POINTS)
+        glVertex3fv(self.location)
+        glEnd()
+        glPointSize(1)
+
+
+# ─────────────────────────── Viewport Camera ──────────────────────────────────
+
+class Camera:
+    def __init__(self):
+        self.azimuth   = math.radians(45)
+        self.elevation = math.radians(25)
+        self.distance  = 8.0
+        self.pivot     = np.array([0.0, 0.0, 0.0], np.float32)
+        self.fov       = 60.0
+        self.ortho     = False
+        self._fixed_view = None  # "front","right","top"
+
+    def position(self):
+        e = self.elevation
+        a = self.azimuth
+        d = self.distance
+        x = d * math.cos(e) * math.sin(a)
+        y = d * math.sin(e)
+        z = d * math.cos(e) * math.cos(a)
+        return np.array([x, y, z], np.float32) + self.pivot
+
+    def setup_projection(self, w, h):
+        glMatrixMode(GL_PROJECTION)
+        glLoadIdentity()
+        aspect = w / h if h > 0 else 1
+        if self.ortho:
+            half = self.distance * 0.5
+            glOrtho(-half*aspect, half*aspect, -half, half, 0.1, 1000)
+        else:
+            gluPerspective(self.fov, aspect, 0.01, 1000)
+        glMatrixMode(GL_MODELVIEW)
+
+    def setup_view(self):
+        glLoadIdentity()
+        pos = self.position()
+        gluLookAt(pos[0], pos[1], pos[2],
+                  self.pivot[0], self.pivot[1], self.pivot[2],
+                  0, 1, 0)
+
+    def orbit(self, dx, dy):
+        self._fixed_view = None
+        self.azimuth   += dx * 0.01
+        self.elevation  = max(-math.pi/2+0.01, min(math.pi/2-0.01, self.elevation + dy*0.01))
+
+    def pan(self, dx, dy):
+        self._fixed_view = None
+        right = np.cross(self.pivot - self.position(), [0,1,0])
+        right = normalize(right)
+        up = np.array([0,1,0], np.float32)
+        speed = self.distance * 0.001
+        self.pivot += right * (-dx * speed) + up * (dy * speed)
+
+    def zoom(self, delta):
+        self.distance = max(0.5, self.distance * (0.9 if delta > 0 else 1.1))
+
+    def set_view(self, view):
+        self._fixed_view = view
+        if view == "front":
+            self.azimuth = 0; self.elevation = 0
+        elif view == "right":
+            self.azimuth = math.pi/2; self.elevation = 0
+        elif view == "top":
+            self.azimuth = 0; self.elevation = math.pi/2 - 0.001
+
+    def get_ray(self, mx, my, w, h):
+        """Get world-space ray from mouse coords."""
+        mv = (GLfloat * 16)()
+        pj = (GLfloat * 16)()
+        vp = (GLint * 4)()
+        glGetFloatv(GL_MODELVIEW_MATRIX, mv)
+        glGetFloatv(GL_PROJECTION_MATRIX, pj)
+        glGetIntegerv(GL_VIEWPORT, vp)
+        mv = np.array(mv).reshape(4,4)
+        pj = np.array(pj).reshape(4,4)
+        vp = list(vp)
+        win_y = vp[3] - my
+        near_pt = unproject(mx, win_y, 0.0, mv, pj, vp)
+        far_pt  = unproject(mx, win_y, 1.0, mv, pj, vp)
+        return near_pt, normalize(far_pt - near_pt)
+
+
+# ─────────────────────────── Grid & Overlays ──────────────────────────────────
+
+def draw_grid(size=10, divisions=20):
+    glLineWidth(1.0)
+    step = size * 2 / divisions
+    for i in range(divisions + 1):
+        x = -size + i * step
+        # X-axis lines
+        if abs(x) < 0.001:
+            glColor3f(0.6, 0.2, 0.2)
+        else:
+            glColor3f(0.22, 0.22, 0.22)
+        glBegin(GL_LINES)
+        glVertex3f(x, 0, -size); glVertex3f(x, 0, size)
+        glEnd()
+        # Z-axis lines
+        z = x
+        if abs(z) < 0.001:
+            glColor3f(0.2, 0.2, 0.6)
+        else:
+            glColor3f(0.22, 0.22, 0.22)
+        glBegin(GL_LINES)
+        glVertex3f(-size, 0, z); glVertex3f(size, 0, z)
+        glEnd()
+
+def draw_world_axes():
+    glLineWidth(2.0)
+    glBegin(GL_LINES)
+    glColor3f(0.8,0.2,0.2); glVertex3f(0,0,0); glVertex3f(1,0,0)  # X red
+    glColor3f(0.2,0.8,0.2); glVertex3f(0,0,0); glVertex3f(0,1,0)  # Y green
+    glColor3f(0.2,0.2,0.8); glVertex3f(0,0,0); glVertex3f(0,0,1)  # Z blue
+    glEnd()
+    glLineWidth(1)
+
+def draw_transform_gizmo(obj, mode):
+    """Draw colored axis arrows for active transform."""
+    if obj is None or mode not in ("grab","rotate","scale"):
+        return
+    loc = obj.location
+    glLineWidth(3)
+    glBegin(GL_LINES)
+    glColor3f(1,0.1,0.1); glVertex3fv(loc); glVertex3f(loc[0]+1.2,loc[1],loc[2])
+    glColor3f(0.1,1,0.1); glVertex3fv(loc); glVertex3f(loc[0],loc[1]+1.2,loc[2])
+    glColor3f(0.1,0.1,1); glVertex3fv(loc); glVertex3f(loc[0],loc[1],loc[2]+1.2)
+    glEnd()
+    glLineWidth(1)
+
+def draw_selection_bounds(obj):
+    """Draw bounding box around selected object."""
+    wv = obj.world_verts()
+    if len(wv) == 0:
+        return
+    mn = wv.min(axis=0) - 0.02
+    mx = wv.max(axis=0) + 0.02
+    corners = [
+        [mn[0],mn[1],mn[2]], [mx[0],mn[1],mn[2]],
+        [mx[0],mx[1],mn[2]], [mn[0],mx[1],mn[2]],
+        [mn[0],mn[1],mx[2]], [mx[0],mn[1],mx[2]],
+        [mx[0],mx[1],mx[2]], [mn[0],mx[1],mx[2]],
+    ]
+    edges = [(0,1),(1,2),(2,3),(3,0),(4,5),(5,6),(6,7),(7,4),(0,4),(1,5),(2,6),(3,7)]
+    glLineWidth(1.5)
+    glColor4f(1.0, 0.7, 0.0, 0.8)
+    glEnable(GL_LINE_STIPPLE)
+    glLineStipple(1, 0xAAAA)
+    glBegin(GL_LINES)
+    for a,b in edges:
+        glVertex3fv(corners[a]); glVertex3fv(corners[b])
+    glEnd()
+    glDisable(GL_LINE_STIPPLE)
+    glLineWidth(1)
+
+
+# ─────────────────────────── UI Renderer ──────────────────────────────────────
+
+class UIRenderer:
+    """Renders HUD overlays using pygame font + OpenGL texture."""
+    def __init__(self):
+        pygame.font.init()
+        try:
+            self.font_large = pygame.font.SysFont("consolas,monospace", 14, bold=True)
+            self.font_med   = pygame.font.SysFont("consolas,monospace", 12)
+            self.font_small = pygame.font.SysFont("consolas,monospace", 11)
+        except:
+            self.font_large = pygame.font.Font(None, 18)
+            self.font_med   = pygame.font.Font(None, 15)
+            self.font_small = pygame.font.Font(None, 13)
+        self._textures = {}
+
+    def _get_text_surf(self, text, font, color=(220,220,220)):
+        key = (text, id(font), color)
+        if key not in self._textures:
+            surf = font.render(text, True, color)
+            self._textures[key] = surf
+        return self._textures[key]
+
+    def draw_text_2d(self, text, x, y, font=None, color=(220,220,220)):
+        if font is None:
+            font = self.font_med
+        surf = font.render(text, True, color)
+        data = pygame.image.tostring(surf, "RGBA", True)
+        w, h = surf.get_size()
+        glWindowPos2i(int(x), int(y))
+        glDrawPixels(w, h, GL_RGBA, GL_UNSIGNED_BYTE, data)
+
+    def draw_rect_2d(self, x, y, w, h, color, win_h):
+        """Draw a filled 2D rect in screen coords."""
+        glMatrixMode(GL_PROJECTION)
+        glPushMatrix(); glLoadIdentity()
+        glOrtho(0, 1280, 0, win_h, -1, 1)
+        glMatrixMode(GL_MODELVIEW)
+        glPushMatrix(); glLoadIdentity()
+        glDisable(GL_DEPTH_TEST); glDisable(GL_LIGHTING)
+        glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+        glColor4f(*color)
+        glBegin(GL_QUADS)
+        glVertex2f(x, win_h-y-h)
+        glVertex2f(x+w, win_h-y-h)
+        glVertex2f(x+w, win_h-y)
+        glVertex2f(x, win_h-y)
+        glEnd()
+        glDisable(GL_BLEND)
+        glEnable(GL_DEPTH_TEST)
+        glMatrixMode(GL_PROJECTION); glPopMatrix()
+        glMatrixMode(GL_MODELVIEW); glPopMatrix()
+
+    def invalidate(self):
+        self._textures.clear()
+
+
+# ─────────────────────────── Main Application ─────────────────────────────────
+
+class BlenderApp:
+    W, H = 1280, 780
+    PANEL_W = 260
+    HEADER_H = 30
+    FOOTER_H = 22
+
+    def __init__(self):
+        pygame.init()
+        self.screen = pygame.display.set_mode(
+            (self.W, self.H), DOUBLEBUF | OPENGL | RESIZABLE)
+        pygame.display.set_caption("PyBlender3D")
+
+        self._init_gl()
+        self.camera = Camera()
+        self.ui = UIRenderer()
+        self.scene: list[Object3D] = []
+        self.selected: Object3D | None = None
+        self.clock = pygame.time.Clock()
+        self.running = True
+
+        # Interaction state
+        self.mouse_btn = [False, False, False]
+        self.last_mouse = (0, 0)
+        self.show_stats = True
+        self.show_add_menu = False
+        self.add_menu_pos = (0, 0)
+        self.edit_mode = False
+        self.transform_mode = None   # "grab"|"rotate"|"scale"
+        self.transform_axis  = None  # "x"|"y"|"z"|None
+        self.transform_start_mouse = (0,0)
+        self.transform_start_loc   = None
+        self.transform_start_rot   = None
+        self.transform_start_scl   = None
+        self.status_message = ""
+        self.status_timer = 0.0
+
+        # Add a default cube
+        cube = Object3D("Cube", "cube")
+        self.scene.append(cube)
+        self.selected = cube
+
+    def _init_gl(self):
+        glEnable(GL_DEPTH_TEST)
+        glDepthFunc(GL_LEQUAL)
+        glEnable(GL_LIGHTING)
+        glEnable(GL_LIGHT0)
+        glLightfv(GL_LIGHT0, GL_POSITION, [4, 8, 4, 0])
+        glLightfv(GL_LIGHT0, GL_DIFFUSE,  [1.0, 0.98, 0.92, 1])
+        glLightfv(GL_LIGHT0, GL_AMBIENT,  [0.18, 0.18, 0.22, 1])
+        glEnable(GL_LIGHT1)
+        glLightfv(GL_LIGHT1, GL_POSITION, [-3, -2, -4, 0])
+        glLightfv(GL_LIGHT1, GL_DIFFUSE,  [0.25, 0.28, 0.35, 1])
+        glEnable(GL_NORMALIZE)
+        glEnable(GL_BLEND)
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+        glClearColor(0.18, 0.18, 0.18, 1)
+        glShadeModel(GL_SMOOTH)
+        glHint(GL_PERSPECTIVE_CORRECTION_HINT, GL_NICEST)
+        glPolygonOffset(1, 1)
+        glEnable(GL_POLYGON_OFFSET_FILL)
+
+    def viewport_rect(self):
+        """3D viewport area (excluding panels)."""
+        return (0, self.HEADER_H, self.W - self.PANEL_W, self.H - self.HEADER_H - self.FOOTER_H)
+
+    def point_in_viewport(self, mx, my):
+        vx, vy, vw, vh = self.viewport_rect()
+        return vx <= mx < vx+vw and vy <= my < vy+vh
+
+    def status(self, msg, duration=2.5):
+        self.status_message = msg
+        self.status_timer = duration
+
+    # ─── Object picking ──────────────────────────────────────────────────────
+
+    def pick_object(self, mx, my):
+        """Ray-sphere (BVH) intersection for selection."""
+        origin, direction = self.camera.get_ray(mx, my - self.HEADER_H, *self._vp_size())
+        best_obj = None
+        best_t = float('inf')
+        for obj in self.scene:
+            if not obj.visible:
+                continue
+            center = obj.center_world()
+            radius = np.linalg.norm(obj.scale) * 0.9
+            oc = origin - center
+            b = 2 * np.dot(oc, direction)
+            c = np.dot(oc, oc) - radius*radius
+            disc = b*b - 4*c
+            if disc < 0:
+                continue
+            t = (-b - math.sqrt(disc)) / 2
+            if t < 0:
+                t = (-b + math.sqrt(disc)) / 2
+            if 0 < t < best_t:
+                best_t = t
+                best_obj = obj
+        return best_obj
+
+    def _vp_size(self):
+        vx, vy, vw, vh = self.viewport_rect()
+        return vw, vh
+
+    # ─── Transform handling ───────────────────────────────────────────────────
+
+    def begin_transform(self, mode):
+        if self.selected is None:
+            return
+        self.transform_mode = mode
+        self.transform_axis = None
+        self.transform_start_mouse = pygame.mouse.get_pos()
+        self.transform_start_loc = self.selected.location.copy()
+        self.transform_start_rot = self.selected.rotation.copy()
+        self.transform_start_scl = self.selected.scale.copy()
+        labels = {"grab":"Grab", "rotate":"Rotate", "scale":"Scale"}
+        self.status(f"{labels[mode]} — X/Y/Z to constrain, LMB confirm, RMB cancel")
+
+    def apply_transform(self, mx, my):
+        if self.selected is None or self.transform_mode is None:
+            return
+        ox, oy = self.transform_start_mouse
+        dx = mx - ox
+        dy = oy - my
+        obj = self.selected
+        axis = self.transform_axis
+        factor = (dx + dy) * 0.01
+
+        if self.transform_mode == "grab":
+            speed = self.camera.distance * 0.003
+            if axis == "x":   obj.location = self.transform_start_loc + np.array([dx*speed, 0, 0])
+            elif axis == "y": obj.location = self.transform_start_loc + np.array([0, dy*speed, 0])
+            elif axis == "z": obj.location = self.transform_start_loc + np.array([0, 0, -dx*speed])
+            else:             obj.location = self.transform_start_loc + np.array([dx*speed, dy*speed, 0])
+
+        elif self.transform_mode == "rotate":
+            amt = factor * 2
+            if axis == "x":   obj.rotation = self.transform_start_rot + np.array([amt,0,0])
+            elif axis == "y": obj.rotation = self.transform_start_rot + np.array([0,amt,0])
+            elif axis == "z": obj.rotation = self.transform_start_rot + np.array([0,0,amt])
+            else:             obj.rotation = self.transform_start_rot + np.array([0,amt,0])
+
+        elif self.transform_mode == "scale":
+            s = max(0.01, 1.0 + factor)
+            if axis == "x":   obj.scale = self.transform_start_scl * np.array([s,1,1])
+            elif axis == "y": obj.scale = self.transform_start_scl * np.array([1,s,1])
+            elif axis == "z": obj.scale = self.transform_start_scl * np.array([1,1,s])
+            else:             obj.scale = self.transform_start_scl * s
+
+    def confirm_transform(self):
+        self.transform_mode = None
+        self.transform_axis = None
+        self.status("Transform applied")
+
+    def cancel_transform(self):
+        if self.selected and self.transform_mode:
+            self.selected.location = self.transform_start_loc.copy()
+            self.selected.rotation = self.transform_start_rot.copy()
+            self.selected.scale    = self.transform_start_scl.copy()
+        self.transform_mode = None
+        self.transform_axis = None
+        self.status("Transform cancelled")
+
+    # ─── Add Objects ──────────────────────────────────────────────────────────
+
+    def add_object(self, mesh_type):
+        names = {"cube":"Cube","sphere":"Sphere","plane":"Plane","cylinder":"Cylinder"}
+        count = sum(1 for o in self.scene if o.mesh_type == mesh_type)
+        name = f"{names.get(mesh_type, mesh_type)}.{count+1:03d}" if count else names.get(mesh_type, mesh_type)
+        obj = Object3D(name, mesh_type)
+        # Place near pivot
+        obj.location = self.camera.pivot + np.array([0, 0, 0], np.float32)
+        colors = {
+            "cube":     (0.80, 0.60, 0.20, 1.0),
+            "sphere":   (0.30, 0.65, 0.85, 1.0),
+            "plane":    (0.50, 0.80, 0.40, 1.0),
+            "cylinder": (0.85, 0.35, 0.35, 1.0),
+        }
+        obj.color = colors.get(mesh_type, (0.7,0.7,0.7,1.0))
+        self.scene.append(obj)
+        self.selected = obj
+        self.show_add_menu = False
+        self.status(f"Added {name}")
+
+    def delete_selected(self):
+        if self.selected:
+            name = self.selected.name
+            self.scene.remove(self.selected)
+            self.selected = self.scene[-1] if self.scene else None
+            self.status(f"Deleted {name}")
+
+    # ─── Event handling ───────────────────────────────────────────────────────
+
+    def handle_events(self):
+        for event in pygame.event.get():
+            if event.type == QUIT:
+                self.running = False
+
+            elif event.type == VIDEORESIZE:
+                self.W, self.H = event.w, event.h
+                self.screen = pygame.display.set_mode(
+                    (self.W, self.H), DOUBLEBUF | OPENGL | RESIZABLE)
+                glViewport(0, 0, self.W, self.H)
+
+            elif event.type == MOUSEBUTTONDOWN:
+                mx, my = event.pos
+                btn = event.button
+
+                # Add menu selection
+                if self.show_add_menu:
+                    self._handle_add_menu_click(mx, my)
+                    self.show_add_menu = False
+                    continue
+
+                if btn == 1:  # Left
+                    if self.transform_mode:
+                        self.confirm_transform()
+                    elif self.point_in_viewport(mx, my):
+                        hit = self.pick_object(mx, my)
+                        if hit:
+                            self.selected = hit
+                            self.status(f"Selected: {hit.name}")
+                        else:
+                            self.selected = None
+                    self.mouse_btn[0] = True
+
+                elif btn == 2:  # Middle
+                    self.mouse_btn[1] = True
+                elif btn == 3:  # Right
+                    if self.transform_mode:
+                        self.cancel_transform()
+                    self.mouse_btn[2] = True
+                elif btn == 4:  # Scroll up
+                    self.camera.zoom(1)
+                elif btn == 5:  # Scroll down
+                    self.camera.zoom(-1)
+                self.last_mouse = (mx, my)
+
+            elif event.type == MOUSEBUTTONUP:
+                if event.button == 1: self.mouse_btn[0] = False
+                elif event.button == 2: self.mouse_btn[1] = False
+                elif event.button == 3: self.mouse_btn[2] = False
+
+            elif event.type == MOUSEMOTION:
+                mx, my = event.pos
+                lx, ly = self.last_mouse
+                dx, dy = mx - lx, my - ly
+
+                if self.transform_mode:
+                    self.apply_transform(mx, my)
+                elif self.point_in_viewport(mx, my):
+                    mods = pygame.key.get_mods()
+                    if self.mouse_btn[1]:
+                        if mods & KMOD_SHIFT:
+                            self.camera.pan(dx, dy)
+                        else:
+                            self.camera.orbit(dx, dy)
+                self.last_mouse = (mx, my)
+
+            elif event.type == KEYDOWN:
+                self._handle_key(event)
+
+    def _handle_add_menu_click(self, mx, my):
+        items = ["Cube", "Sphere", "Plane", "Cylinder"]
+        ax, ay = self.add_menu_pos
+        item_h = 28
+        for i, item in enumerate(items):
+            iy = ay + i * item_h
+            if ax <= mx <= ax + 140 and iy <= my <= iy + item_h:
+                self.add_object(item.lower())
+                return
+
+    def _handle_key(self, event):
+        key = event.key
+        mods = event.mod
+
+        if self.transform_mode:
+            if key == K_x: self.transform_axis = "x"; self.status(f"Constrained to X axis")
+            elif key == K_y: self.transform_axis = "y"; self.status(f"Constrained to Y axis")
+            elif key == K_z: self.transform_axis = "z"; self.status(f"Constrained to Z axis")
+            elif key == K_ESCAPE: self.cancel_transform()
+            elif key == K_RETURN: self.confirm_transform()
+            return
+
+        if key == K_g: self.begin_transform("grab")
+        elif key == K_r: self.begin_transform("rotate")
+        elif key == K_s: self.begin_transform("scale")
+        elif key == K_a:
+            if mods & KMOD_SHIFT:
+                self.add_menu_pos = pygame.mouse.get_pos()
+                self.show_add_menu = True
+            else:
+                if self.selected:
+                    self.selected = None
+                    self.status("Deselect all")
+                elif self.scene:
+                    self.selected = self.scene[0]
+                    self.status("Select all")
+        elif key == K_DELETE or key == K_x:
+            self.delete_selected()
+        elif key == K_TAB:
+            self.edit_mode = not self.edit_mode
+            self.status(f"{'Edit' if self.edit_mode else 'Object'} Mode")
+        elif key == K_h:
+            self.show_stats = not self.show_stats
+        elif key == K_F1: self.add_object("cube")
+        elif key == K_F2: self.add_object("sphere")
+        elif key == K_F3: self.add_object("plane")
+        elif key == K_F4: self.add_object("cylinder")
+        elif key == K_KP1: self.camera.set_view("front"); self.status("Front View")
+        elif key == K_KP3: self.camera.set_view("right"); self.status("Right View")
+        elif key == K_KP7: self.camera.set_view("top"); self.status("Top View")
+        elif key == K_KP5:
+            self.camera.ortho = not self.camera.ortho
+            self.status(f"{'Orthographic' if self.camera.ortho else 'Perspective'} projection")
+        elif key == K_ESCAPE: self.show_add_menu = False
+
+    # ─── Rendering ───────────────────────────────────────────────────────────
+
+    def render_3d_viewport(self):
+        vx, vy, vw, vh = self.viewport_rect()
+        glViewport(vx, self.H - vy - vh, vw, vh)
+        glScissor(vx,  self.H - vy - vh, vw, vh)
+        glEnable(GL_SCISSOR_TEST)
+
+        glClear(GL_DEPTH_BUFFER_BIT)
+
+        self.camera.setup_projection(vw, vh)
+        self.camera.setup_view()
+
+        # Grid
+        glDisable(GL_LIGHTING)
+        draw_grid()
+        draw_world_axes()
+
+        # Objects
+        for obj in self.scene:
+            is_sel = (obj is self.selected)
+            obj.draw(selected=is_sel, edit_mode=self.edit_mode and is_sel)
+            if is_sel:
+                obj.draw_origin()
+
+        # Selection bounding box
+        if self.selected:
+            draw_selection_bounds(self.selected)
+
+        # Transform gizmo
+        if self.selected and self.transform_mode:
+            draw_transform_gizmo(self.selected, self.transform_mode)
+
+        glDisable(GL_SCISSOR_TEST)
+
+    def render_ui(self):
+        """Draw 2D overlay UI over the 3D viewport."""
+        glViewport(0, 0, self.W, self.H)
+        glDisable(GL_DEPTH_TEST)
+        glDisable(GL_LIGHTING)
+
+        # --- Header bar ---
+        self.ui.draw_rect_2d(0, 0, self.W, self.HEADER_H, (0.13,0.13,0.13,1.0), self.H)
+        # Title
+        self.ui.draw_text_2d("PyBlender3D", 10, self.H - self.HEADER_H + 8,
+                              self.ui.font_large, (220,200,100))
+        # Mode indicator
+        mode_text = "EDIT MODE" if self.edit_mode else "OBJECT MODE"
+        mode_col  = (130,200,255) if self.edit_mode else (180,220,130)
+        self.ui.draw_text_2d(mode_text, 200, self.H - self.HEADER_H + 8,
+                              self.ui.font_large, mode_col)
+
+        # Camera info
+        cam_info = f"{'ORTHO' if self.camera.ortho else 'PERSP'}  dist:{self.camera.distance:.1f}"
+        self.ui.draw_text_2d(cam_info, self.W - self.PANEL_W - 200, self.H - self.HEADER_H + 8,
+                              self.ui.font_med, (160,160,160))
+
+        # --- Footer bar ---
+        self.ui.draw_rect_2d(0, self.H - self.FOOTER_H, self.W, self.FOOTER_H, (0.10,0.10,0.10,1.0), self.H)
+        # Status message
+        if self.status_timer > 0:
+            self.ui.draw_text_2d(self.status_message, 10, 4, self.ui.font_med, (255,220,100))
+
+        # --- Right panel ---
+        px = self.W - self.PANEL_W
+        self.ui.draw_rect_2d(px, self.HEADER_H, self.PANEL_W, self.H - self.HEADER_H - self.FOOTER_H,
+                              (0.14,0.14,0.14,1.0), self.H)
+
+        y = self.HEADER_H + 14
+        panel_x = px + 10
+
+        # Scene panel
+        self.ui.draw_text_2d("▼ SCENE OBJECTS", panel_x, self.H - y, self.ui.font_large, (200,200,200))
+        y += 22
+        self.ui.draw_rect_2d(px+4, y+self.HEADER_H-8, self.PANEL_W-8, 1, (0.3,0.3,0.3,1), self.H)
+        y += 4
+
+        for obj in self.scene:
+            row_col = (0.25,0.35,0.55,0.7) if obj is self.selected else (0.18,0.18,0.18,0)
+            self.ui.draw_rect_2d(px+4, y+self.HEADER_H-2, self.PANEL_W-8, 18, row_col, self.H)
+            col = (255,200,80) if obj is self.selected else (190,190,190)
+            icon = {"cube":"▣","sphere":"●","plane":"▬","cylinder":"⬬"}.get(obj.mesh_type,"◆")
+            label = f" {icon}  {obj.name}"
+            self.ui.draw_text_2d(label, panel_x, self.H - y - 14, self.ui.font_med, col)
+            y += 20
+
+        # Properties panel for selected
+        y += 10
+        if self.selected:
+            obj = self.selected
+            self.ui.draw_text_2d("▼ PROPERTIES", panel_x, self.H - y, self.ui.font_large, (200,200,200))
+            y += 22
+
+            def prop_row(label, val, color=(180,180,180)):
+                self.ui.draw_text_2d(f"{label}", panel_x, self.H - y, self.ui.font_small, (130,130,130))
+                self.ui.draw_text_2d(f"{val}", panel_x + 80, self.H - y, self.ui.font_small, color)
+
+            loc = obj.location
+            rot = np.degrees(obj.rotation)
+            scl = obj.scale
+            prop_row("Location", f"X:{loc[0]:+.2f} Y:{loc[1]:+.2f} Z:{loc[2]:+.2f}", (180,220,180)); y+=15
+            prop_row("Rotation", f"X:{rot[0]:+.1f}° Y:{rot[1]:+.1f}° Z:{rot[2]:+.1f}°", (220,200,180)); y+=15
+            prop_row("Scale",    f"X:{scl[0]:.2f}  Y:{scl[1]:.2f}  Z:{scl[2]:.2f}", (180,210,230)); y+=15
+            prop_row("Type",     obj.mesh_type.capitalize(), (200,160,255)); y+=15
+            prop_row("Faces",    str(len(obj.tris)), (160,160,160)); y+=15
+            prop_row("Verts",    str(len(obj.verts_local)), (160,160,160)); y+=20
+
+        # --- Hotkeys panel ---
+        if self.show_stats:
+            y2 = self.HEADER_H + 10
+            keys = [
+                ("G",         "Grab/Move"),
+                ("R",         "Rotate"),
+                ("S",         "Scale"),
+                ("X/Y/Z",     "Lock axis"),
+                ("A",         "Deselect all"),
+                ("Shift+A",   "Add object"),
+                ("Tab",       "Edit mode"),
+                ("Del",       "Delete"),
+                ("F1-F4",     "Add shape"),
+                ("Numpad 1",  "Front"),
+                ("Numpad 3",  "Right"),
+                ("Numpad 7",  "Top"),
+                ("Numpad 5",  "Ortho toggle"),
+                ("MMB drag",  "Orbit"),
+                ("Shift+MMB", "Pan"),
+                ("Scroll",    "Zoom"),
+                ("H",         "Toggle this"),
+            ]
+            self.ui.draw_rect_2d(8, y2, 185, len(keys)*16+12, (0.08,0.08,0.08,0.75), self.H)
+            for shortcut, desc in keys:
+                self.ui.draw_text_2d(f"{shortcut:<12} {desc}", 14, self.H - y2 - 12, self.ui.font_small, (150,150,150))
+                y2 += 16
+
+        # --- Stats overlay ---
+        if self.show_stats:
+            fps = self.clock.get_fps()
+            objs = len(self.scene)
+            tris = sum(len(o.tris) for o in self.scene)
+            stat_x = self.W - self.PANEL_W - 10
+            self.ui.draw_text_2d(f"FPS: {fps:.0f}", stat_x - 100, self.H - self.HEADER_H - 14,
+                                  self.ui.font_small, (100,200,100))
+            self.ui.draw_text_2d(f"Objects: {objs}  Tris: {tris}", stat_x - 180,
+                                  self.H - self.HEADER_H - 28, self.ui.font_small, (130,130,130))
+
+        # --- Add menu ---
+        if self.show_add_menu:
+            ax, ay = self.add_menu_pos
+            items = [("▣  Cube (F1)",None), ("●  Sphere (F2)",None), ("▬  Plane (F3)",None), ("⬬  Cylinder (F4)",None)]
+            item_h = 28
+            self.ui.draw_rect_2d(ax, ay, 160, len(items)*item_h+8, (0.20,0.20,0.22,0.97), self.H)
+            self.ui.draw_rect_2d(ax, ay, 160, 18, (0.10,0.10,0.12,1.0), self.H)
+            self.ui.draw_text_2d("Add Object", ax+6, self.H - ay - 14, self.ui.font_small, (180,180,180))
+            for i, (label, _) in enumerate(items):
+                iy = ay + 20 + i * item_h
+                mx, my = pygame.mouse.get_pos()
+                hover = ax <= mx <= ax+160 and iy <= my <= iy+item_h
+                if hover:
+                    self.ui.draw_rect_2d(ax+2, iy+2, 156, item_h-4, (0.3,0.45,0.7,0.6), self.H)
+                col = (255,230,120) if hover else (200,200,200)
+                self.ui.draw_text_2d(label, ax+10, self.H - iy - item_h//2 - 5, self.ui.font_med, col)
+
+        # --- Transform indicator ---
+        if self.transform_mode:
+            axis_str = f" [{self.transform_axis.upper()}]" if self.transform_axis else " [FREE]"
+            colors = {"grab":(255,180,60),"rotate":(100,220,255),"scale":(180,255,100)}
+            col = colors.get(self.transform_mode,(220,220,220))
+            mode_label = self.transform_mode.upper()
+            self.ui.draw_rect_2d(self.W//2 - 120, self.H//2 - 15, 240, 30, (0.1,0.1,0.12,0.85), self.H)
+            self.ui.draw_text_2d(f"{mode_label}{axis_str}  (confirm: LMB  cancel: RMB)",
+                                  self.W//2 - 115, self.H//2 - 8, self.ui.font_med, col)
+
+        glEnable(GL_DEPTH_TEST)
+
+    def run(self):
+        dt = 0.016
+        while self.running:
+            dt = self.clock.tick(60) / 1000.0
+            self.handle_events()
+
+            # Update status timer
+            if self.status_timer > 0:
+                self.status_timer = max(0, self.status_timer - dt)
+
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+            self.ui.invalidate()  # allow font cache to refresh
+
+            self.render_3d_viewport()
+            self.render_ui()
+
+            pygame.display.flip()
+
+        pygame.quit()
+
+
+# ─────────────────────────── Entry point ──────────────────────────────────────
+
+if __name__ == "__main__":
+    print("="*55)
+    print("  PyBlender3D — A 3D Editor in Python")
+    print("="*55)
+    print("  Controls:")
+    print("    Middle Mouse drag  → Orbit")
+    print("    Shift + MMB drag   → Pan")
+    print("    Scroll             → Zoom")
+    print("    Left Click         → Select object")
+    print("    G / R / S          → Grab / Rotate / Scale")
+    print("    X / Y / Z          → Constrain transform to axis")
+    print("    Shift+A            → Add object menu")
+    print("    Delete             → Delete selected")
+    print("    Tab                → Toggle Edit Mode")
+    print("    Numpad 1/3/7       → Front/Right/Top view")
+    print("    Numpad 5           → Toggle Ortho/Perspective")
+    print("    H                  → Toggle hotkey overlay")
+    print("="*55)
+    app = BlenderApp()
+    app.run()
